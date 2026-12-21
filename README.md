@@ -52,9 +52,17 @@ kubectl -n atomscan create secret docker-registry atomdrift-reg \
 
 `/v2/token` validates the Basic credential (accepting the `i13_…` token as
 either password or username) against `TOKENS_KV` and returns that same opaque
-token as the Bearer credential. No JWT signing key is needed, and revocation
-latency stays the same 60-second `TOKENS_KV` cache TTL used by `beamline` and
-`rules`.
+token as the Bearer credential. Treat the response as a long-lived secret.
+`expires_in` tells clients when to refresh and does not expire the underlying
+key. The registry checks private requests against `TOKENS_KV` with a 60-second
+cache TTL. [KV changes can take longer to propagate](https://developers.cloudflare.com/kv/concepts/how-kv-works/#consistency)
+after a revocation.
+
+The Worker accepts only `https://oci.atomdrift.org`. If the registry moves,
+update both the custom domain in `wrangler.toml` and `REGISTRY_ORIGIN` in
+`oci.js`. Token requests may omit `service` or specify the registry host.
+The supported repository scopes are `repository:scan:pull` and
+`repository:scanz:pull`.
 
 ## R2 layout
 
@@ -87,7 +95,10 @@ make dev     # http://127.0.0.1:8789
 make deploy  # lint, test, then wrangler deploy
 ```
 
-`make dev` serves from local directories with the `oci/` layout:
+`make dev` serves from trusted local directories with the `oci/` layout.
+Keep these directories writable only by trusted users. The adapter rejects
+symlinks inside them. Local token records follow Dash's format, including
+26-character lowercase alphanumeric organization IDs.
 
 ```sh
 OCI_PUBLIC_DIR=/path/to/public \

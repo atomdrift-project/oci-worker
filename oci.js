@@ -30,7 +30,7 @@ const V2_OBJ_RE = /^\/v2\/([a-z0-9._-]+)\/(manifests|blobs)\/([^/]+)$/;
 /** Upper bound on a manifest JSON read into memory (guards against layer digests). */
 const MAX_MANIFEST_BYTES = 4 * 1024 * 1024;
 const MAX_TAG_BYTES = 73; // sha256:<hex> with an optional LF or CRLF
-/** Opaque bearer token lifetime returned by `/v2/token` (seconds). */
+/** Client refresh interval. The underlying Dash key remains valid until revoked. */
 const TOKEN_LIFETIME_S = 300;
 /** Sentinel bearer token issued for anonymous pulls of public repositories. */
 const ANONYMOUS_TOKEN = "anonymous";
@@ -58,10 +58,7 @@ const OCI_INDEX_TYPE = "application/vnd.oci.image.index.v1+json";
 const OCI_MANIFEST_TYPE = "application/vnd.oci.image.manifest.v1+json";
 
 /**
- * First 64 bits of SHA-256(token), in hex. Computed identically to beamline
- * and iso13/rules so Dash's key-usage query reads all three Workers together.
- *
- * @param {string} token
+ * @param {Uint8Array} bytes
  * @returns {Promise<string>}
  */
 async function sha256Hex(bytes) {
@@ -130,7 +127,7 @@ export async function handle(request, env, origin = REGISTRY_ORIGIN) {
   }
   logLine("request", {
     rid,
-    method: response.status === 405 ? "unsupported" : request.method,
+    method: ["GET", "HEAD"].includes(request.method) ? request.method : "unsupported",
     path: logPath(url.pathname),
     repo: repo || undefined,
     status: response.status,
@@ -247,8 +244,7 @@ function serveVersionCheck(request, ctx) {
  * Clients send `Authorization: Basic base64(user:i13_…)` (from `docker login`
  * or Kubernetes `imagePullSecrets`). A valid zero-day key is echoed back as
  * the opaque Bearer token so `/v2/*` validates every pull directly against
- * `TOKENS_KV` with no signing keys and the same 60s revocation latency as
- * `iso13/rules`.
+ * `TOKENS_KV` with the same cache TTL as `iso13/rules`.
  *
  * For unauthenticated callers asking only for a public repository (e.g.
  * `scope=repository:scan:pull`), issues the `"anonymous"` sentinel token so
@@ -259,8 +255,21 @@ function serveVersionCheck(request, ctx) {
  * @returns {Response}
  */
 function serveToken(request, ctx) {
-  const scopes = ctx.url.searchParams.getAll("scope");
-  const asksPrivate = scopes.some((scope) => scopeTouchesPrivate(scope));
+  const services = ctx.url.searchParams.getAll("service");
+  if (services.length > 1 || (services.length === 1 && services[0] !== ctx.url.host)) {
+    return ociError(400, "DENIED", "Invalid token service.");
+  }
+  // Clients may repeat scope or combine entries with spaces. Check every entry.
+  const scopes = ctx.url.searchParams.getAll("scope").flatMap((value) => value.split(/ +/)).filter(Boolean);
+  let asksPrivate = false;
+  for (const scope of scopes) {
+    const [type, name, action, extra] = scope.split(":");
+    const repo = REPOS.get(name);
+    if (type !== "repository" || !repo || action !== "pull" || extra !== undefined) {
+      return ociError(401, "DENIED", "Unsupported registry scope.");
+    }
+    if (repo.private) asksPrivate = true;
+  }
 
   if (ctx.auth.present) {
     if (!ctx.auth.org) {
@@ -337,17 +346,21 @@ async function serveManifest(request, bucket, spec, repoName, ref, ctx) {
     isTag = true;
     const tagObj = await bucket.get(`oci/tags/${repoName}/${ref}`);
     if (!tagObj) {
-      return ociError(404, "MANIFEST_UNKNOWN", `Tag ${repoName}:${ref} was not found.`);
+      return ociError(404, "MANIFEST_UNKNOWN", "Tag was not found.");
     }
-    const rawDigest = (await tagObj.text()).trim();
-    const ptrMatch = DIGEST_RE.exec(rawDigest);
+    let ptrMatch;
+    if (Number.isSafeInteger(tagObj.size) && tagObj.size >= 71 && tagObj.size <= MAX_TAG_BYTES) {
+      ptrMatch = DIGEST_RE.exec((await tagObj.text()).replace(/\r?\n$/, ""));
+    } else {
+      await tagObj.body?.cancel?.();
+    }
     if (!ptrMatch) {
-      logLine("tag_corrupt", { rid: ctx.rid, repo: repoName, tag: ref });
-      return ociError(500, "UNKNOWN", `Tag pointer ${repoName}:${ref} is malformed.`);
+      logLine("tag_corrupt", { rid: ctx.rid, repo: repoName });
+      return ociError(500, "UNKNOWN", "Tag pointer is malformed.");
     }
     hex = ptrMatch[1];
   } else {
-    return ociError(400, "TAG_INVALID", `Invalid manifest reference ${ref}.`);
+    return ociError(400, "TAG_INVALID", "Invalid manifest reference.");
   }
 
   const digest = `sha256:${hex}`;
@@ -357,7 +370,7 @@ async function serveManifest(request, bucket, spec, repoName, ref, ctx) {
   if (!head) {
     return ociError(404, "MANIFEST_UNKNOWN", `Manifest ${digest} was not found.`);
   }
-  if (head.size > MAX_MANIFEST_BYTES) {
+  if (!Number.isSafeInteger(head.size) || head.size <= 0 || head.size > MAX_MANIFEST_BYTES) {
     return ociError(404, "MANIFEST_UNKNOWN", `Object ${digest} is not a manifest.`);
   }
 
@@ -365,7 +378,16 @@ async function serveManifest(request, bucket, spec, repoName, ref, ctx) {
   if (!object) {
     return ociError(404, "MANIFEST_UNKNOWN", `Manifest ${digest} was not found.`);
   }
+  // HEAD and GET are separate reads. Never buffer a replacement object.
+  if (object.size !== head.size || object.version !== head.version) {
+    await object.body?.cancel?.();
+    return ociError(404, "MANIFEST_UNKNOWN", "Manifest changed during read.");
+  }
   const bytes = new Uint8Array(await object.arrayBuffer());
+  if (bytes.byteLength !== object.size || (await sha256Hex(bytes)) !== hex) {
+    logLine("manifest_corrupt", { rid: ctx.rid, repo: repoName, digest });
+    return ociError(500, "UNKNOWN", "Manifest digest mismatch.");
+  }
   const mediaType = detectManifestMediaType(bytes);
   if (!mediaType) {
     return ociError(404, "MANIFEST_UNKNOWN", `Object ${digest} is not a valid OCI manifest.`);
@@ -406,7 +428,7 @@ async function serveManifest(request, bucket, spec, repoName, ref, ctx) {
 async function serveBlob(request, bucket, spec, repoName, ref, ctx) {
   const digestMatch = DIGEST_RE.exec(ref);
   if (!digestMatch) {
-    return ociError(400, "DIGEST_INVALID", `Invalid blob digest ${ref}.`);
+    return ociError(400, "DIGEST_INVALID", "Invalid blob digest.");
   }
   const hex = digestMatch[1];
   const digest = `sha256:${hex}`;
@@ -444,7 +466,8 @@ async function serveBlob(request, bucket, spec, repoName, ref, ctx) {
   }
 
   const rangeHeader = request.headers.get("range");
-  if (rangeHeader) {
+  const ifRange = request.headers.get("if-range");
+  if (rangeHeader && (ifRange === null || ifRange === etag)) {
     const parsed = parseRange(rangeHeader);
     if (parsed) {
       const head = await bucket.head(key);
@@ -452,6 +475,7 @@ async function serveBlob(request, bucket, spec, repoName, ref, ctx) {
       const resolved = resolveRange(parsed, head.size);
       if (!resolved) {
         const headers = baseHeaders();
+        headers.set("cache-control", "no-store");
         headers.set("content-range", `bytes */${head.size}`);
         return new Response(null, { status: 416, headers });
       }
@@ -459,6 +483,13 @@ async function serveBlob(request, bucket, spec, repoName, ref, ctx) {
       const length = end - start + 1;
       const object = await bucket.get(key, { range: { offset: start, length } });
       if (!object) return ociError(404, "BLOB_UNKNOWN", `Blob ${digest} was not found.`);
+      if (
+        object.size !== head.size || object.version !== head.version ||
+        (object.range && (object.range.offset !== start || object.range.length !== length))
+      ) {
+        await object.body?.cancel?.();
+        return ociError(500, "UNKNOWN", "Inconsistent blob range.");
+      }
       const headers = baseHeaders();
       headers.set("content-range", `bytes ${start}-${end}/${head.size}`);
       headers.set("content-length", String(length));
@@ -511,48 +542,48 @@ function requireZeroDay(ctx, repoName) {
  * @returns {Promise<AuthState>}
  */
 async function authenticate(request, env, rid) {
-  const raw = (request.headers.get("authorization") || "").trim();
-  if (!raw) return { present: false, anonymous: false, token: "", org: null };
+  const raw = request.headers.get("authorization");
+  if (raw === null) return { present: false, anonymous: false, token: "", org: null };
+  const denied = { present: true, anonymous: false, token: "", org: null };
+  if (raw.length > 4096) return denied;
 
   let candidate = "";
-  const bearer = /^Bearer\s+(\S+)$/i.exec(raw);
+  const bearer = /^Bearer +([a-z0-9_]+)$/i.exec(raw);
   if (bearer) {
     if (bearer[1] === ANONYMOUS_TOKEN) {
       return { present: false, anonymous: true, token: "", org: null };
     }
     candidate = bearer[1];
   } else {
-    const basic = /^Basic\s+(\S+)$/i.exec(raw);
-    if (!basic) return { present: true, anonymous: false, token: "", org: null };
+    const basic = /^Basic +([a-z0-9+/]+={0,2})$/i.exec(raw);
+    if (!basic) return denied;
     candidate = extractBasicToken(basic[1]);
   }
 
-  if (!candidate || !TOKEN_RE.test(candidate)) {
-    return { present: true, anonymous: false, token: "", org: null };
-  }
-  if (!env?.TOKENS_KV) {
-    return { present: true, anonymous: false, token: candidate, org: null };
-  }
+  if (!TOKEN_RE.test(candidate) || !env?.TOKENS_KV) return denied;
   try {
     const stored = await env.TOKENS_KV.get(`tok:${candidate}`, { cacheTtl: TOKEN_CACHE_TTL_S });
-    const row = stored ? JSON.parse(stored) : null;
-    const tid = await fingerprint(candidate);
-    if (row?.oid) {
+    const row = stored && stored.length <= 1024 ? JSON.parse(stored) : null;
+    // Dash uses the first 64 bits of SHA-256(token) for usage reporting.
+    const tid = (await sha256Hex(new TextEncoder().encode(candidate))).slice(0, 16);
+    if (
+      typeof row?.oid === "string" && OID_RE.test(row.oid) &&
+      typeof row.tier === "string" && /^[a-z][a-z0-9_-]{0,31}$/.test(row.tier)
+    ) {
       return {
         present: true,
         anonymous: false,
         token: candidate,
-        org: { oid: String(row.oid), tier: String(row.tier || "free"), tid },
+        org: { oid: row.oid, tier: row.tier, tid },
       };
     }
     logLine("token_unknown", { rid, tid });
-    return { present: true, anonymous: false, token: candidate, org: null };
-  } catch (err) {
+  } catch {
     // Fail closed on KV errors: private images are never served when the token
     // namespace cannot be read. Public `scan` pulls never consult `auth.org`.
-    logLine("token_lookup_failed", { rid, err: errText(err) });
-    return { present: true, anonymous: false, token: candidate, org: null };
+    logLine("token_lookup_failed", { rid });
   }
+  return denied;
 }
 
 /**
@@ -570,6 +601,7 @@ function extractBasicToken(encoded) {
   } catch {
     return "";
   }
+  if (/\p{Cc}/u.test(decoded)) return "";
   const colon = decoded.indexOf(":");
   if (colon === -1) return decoded.trim();
   const user = decoded.slice(0, colon).trim();
@@ -588,20 +620,6 @@ function hasZeroDay(org) {
 }
 
 /**
- * Whether an OCI token scope parameter asks for any private repository (or an
- * unrecognised one, failing closed).
- *
- * @param {string} scope e.g. `repository:scanz:pull`
- * @returns {boolean}
- */
-function scopeTouchesPrivate(scope) {
-  const parts = String(scope || "").split(":");
-  if (parts[0] !== "repository" || parts.length < 3) return true;
-  const repo = REPOS.get(parts[1]);
-  return !repo || repo.private;
-}
-
-/**
  * Determine the OCI/Docker `Content-Type` from a manifest JSON buffer.
  * Returns null if the buffer is not a valid v2 manifest or index JSON.
  *
@@ -615,13 +633,23 @@ function detectManifestMediaType(bytes) {
   } catch {
     return null;
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-  if (typeof parsed.mediaType === "string" && /^application\/vnd\.[a-z0-9.+-]+$/i.test(parsed.mediaType)) {
-    return parsed.mediaType;
+  if (parsed?.schemaVersion !== 2) return null;
+  const index = Array.isArray(parsed.manifests);
+  const image = parsed.config !== null && typeof parsed.config === "object" &&
+    !Array.isArray(parsed.config) && Array.isArray(parsed.layers);
+  if (index === image) return null;
+  const type = parsed.mediaType;
+  if (type === undefined) return index ? OCI_INDEX_TYPE : OCI_MANIFEST_TYPE;
+  if (typeof type !== "string" || !/^application\/vnd\.[a-z0-9.+-]{1,127}$/i.test(type)) return null;
+  // Preserve vendor extensions, but known types must agree with the document.
+  const normalized = type.toLowerCase();
+  if (normalized === OCI_INDEX_TYPE || normalized === "application/vnd.docker.distribution.manifest.list.v2+json") {
+    return index ? type : null;
   }
-  if (Array.isArray(parsed.manifests)) return OCI_INDEX_TYPE;
-  if (parsed.config && Array.isArray(parsed.layers)) return OCI_MANIFEST_TYPE;
-  return null;
+  if (normalized === OCI_MANIFEST_TYPE || normalized === "application/vnd.docker.distribution.manifest.v2+json") {
+    return image ? type : null;
+  }
+  return type;
 }
 
 /**
@@ -637,14 +665,14 @@ function parseRange(header) {
   if (!match) return null;
   const spec = match[1].trim();
   const suffix = /^-(\d+)$/.exec(spec);
-  if (suffix) return { suffix: Number(suffix[1]) };
+  // Values larger than any supported object still have well-defined bounds.
+  const position = (digits) => Math.min(Number(digits), Number.MAX_SAFE_INTEGER);
+  if (suffix) return { suffix: position(suffix[1]) };
   const range = /^(\d+)-(\d*)$/.exec(spec);
   if (!range) return null;
-  const start = Number(range[1]);
-  const end = range[2] === "" ? undefined : Number(range[2]);
-  if (!Number.isSafeInteger(start) || (end !== undefined && (!Number.isSafeInteger(end) || end < start))) {
-    return null;
-  }
+  const start = position(range[1]);
+  const end = range[2] === "" ? undefined : position(range[2]);
+  if (end !== undefined && end < start) return null;
   return { start, end };
 }
 
@@ -790,14 +818,6 @@ function docs(origin) {
   return new Response(body, {
     headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "public, max-age=300" },
   });
-}
-
-/**
- * @param {unknown} err
- * @returns {string}
- */
-function errText(err) {
-  return String((err && err.message) || err);
 }
 
 const STRUCTURED_LOGS = typeof navigator !== "undefined" && /Cloudflare/i.test(navigator.userAgent || "");

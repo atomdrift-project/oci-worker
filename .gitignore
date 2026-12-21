@@ -1,2 +1,7 @@
 .wrangler-deploy-*
+.dev.vars
+.dev.vars.*
+.env
+.env.*
 .DS_Store
+.wrangler

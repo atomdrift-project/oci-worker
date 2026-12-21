@@ -4,6 +4,7 @@ compatibility_date = "2026-08-19"
 
 # No workers.dev hostname. The custom domain is the only door to the registry.
 workers_dev = false
+preview_urls = false
 
 # `custom_domain` makes wrangler create the DNS record and hostname binding on
 # deploy, matching iso13/rules. The atomdrift.org zone lives on this account.
