@@ -5,82 +5,82 @@
 // so multi-hundred-MiB image layers never buffer in memory) and TOKENS_KV over
 // an env JSON map, keeping oci.js free of local-only branches.
 
-import { createServer } from "node:http";
-import { readdirSync } from "node:fs";
-import { Readable } from "node:stream";
-import { pipeline } from "node:stream/promises";
-import { dirBucket } from "./local-bucket.js";
-import { handle } from "./oci.js";
+import { createServer } from 'node:http';
+import { readdirSync } from 'node:fs';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { dirBucket } from './local-bucket.js';
+import { handle } from './oci.js';
 
-const PORT = Number(process.env.PORT) || 8789;
-const FRESH_DIR = process.env.OCI_FRESH_DIR || "";
-const PUBLIC_DIR = process.env.OCI_PUBLIC_DIR || "";
+/** @import { RegistryBindings } from './oci.js' */
+
+const port = Number(process.env.PORT) || 8789;
+const freshDirectory = process.env.OCI_FRESH_DIR || '';
+const publicDirectory = process.env.OCI_PUBLIC_DIR || '';
 // `tok:<token>` rows as JSON: {"i13_krypton85_…": {"oid":"…","tier":"oem"}}
-const TOKENS = process.env.OCI_TOKENS || "";
+const tokens = process.env.OCI_TOKENS;
+const tokenRows = tokens ? JSON.parse(tokens) : undefined;
 
-/**
- * Read-only KV shim over tokens provided in the environment.
- *
- * @param {string} json
- * @returns {{get: Function}|null}
- */
-function tokenKV(json) {
-  if (!json) return null;
-  const rows = JSON.parse(json);
-  return {
+/** @type {RegistryBindings} */
+const bindings = {
+  OCI_FRESH: dirBucket(freshDirectory),
+  OCI_PUBLIC: dirBucket(publicDirectory),
+  TOKENS_KV: tokenRows === undefined ? null : {
+    /**
+     * @param {string} key KV key to look up.
+     * @returns {Promise<string|null>} Serialized Dash token record, if present.
+     */
     async get(key) {
-      const token = key.startsWith("tok:") ? key.slice("tok:".length) : key;
-      return Object.hasOwn(rows, token) ? JSON.stringify(rows[token]) : null;
+      const token = key.replace(/^tok:/, '');
+      return Object.hasOwn(tokenRows, token) ? JSON.stringify(tokenRows[token]) : null;
     },
-  };
-}
-
-const env = {
-  OCI_FRESH: dirBucket(FRESH_DIR),
-  OCI_PUBLIC: dirBucket(PUBLIC_DIR),
-  TOKENS_KV: tokenKV(TOKENS),
+  },
 };
 
-const server = createServer(async (req, res) => {
+const server = createServer(async (incoming, outgoing) => {
   try {
-    const host = req.headers.host;
-    if ((host !== `127.0.0.1:${PORT}` && host !== `localhost:${PORT}`) ||
-        !req.url.startsWith("/") || req.headersDistinct.authorization?.length > 1 ||
-        req.headersDistinct.host?.length !== 1) {
-      res.writeHead(400, { "cache-control": "no-store" });
-      res.end();
+    const { host } = incoming.headers;
+    const allowedHost = host === `127.0.0.1:${port}` || host === `localhost:${port}`;
+    const authorizationCount = incoming.headersDistinct.authorization?.length ?? 0;
+    if (!allowedHost || !incoming.url?.startsWith('/') || authorizationCount > 1
+      || incoming.headersDistinct.host?.length !== 1) {
+      outgoing.writeHead(400, { 'cache-control': 'no-store' });
+      outgoing.end();
       return;
     }
     const origin = `http://${host}`;
-    const request = new Request(origin + req.url, {
-      method: req.method,
-      headers: req.headers,
+    const headers = Object.fromEntries(
+      Object.entries(incoming.headers).map(([name, value]) => [name, String(value)]),
+    );
+    const request = new Request(`${origin}${incoming.url}`, {
+      method: incoming.method,
+      headers,
     });
-    const response = await handle(request, env, origin);
-    res.writeHead(response.status, Object.fromEntries(response.headers));
+    const response = await handle(request, bindings, origin);
+    outgoing.writeHead(response.status, Object.fromEntries(response.headers));
     if (!response.body) {
-      res.end();
+      outgoing.end();
       return;
     }
-    await pipeline(Readable.fromWeb(response.body), res);
+    await pipeline(Readable.fromWeb(response.body), outgoing);
   } catch {
-    console.error(JSON.stringify({ event: "local_error" }));
-    if (res.headersSent) {
-      res.destroy();
+    console.error(JSON.stringify({ event: 'local_error' }));
+    if (outgoing.headersSent) {
+      outgoing.destroy();
       return;
     }
-    res.writeHead(400, { "content-type": "text/plain", "cache-control": "no-store" });
-    res.end("bad request\n");
+    outgoing.writeHead(400, { 'content-type': 'text/plain', 'cache-control': 'no-store' });
+    outgoing.end('bad request\n');
   }
 });
 
-server.listen(PORT, "127.0.0.1", () => {
-  console.log(`oci on http://127.0.0.1:${PORT}`);
-  for (const [name, dir] of [
-    ["fresh", FRESH_DIR],
-    ["public", PUBLIC_DIR],
-  ]) {
-    if (!dir) console.log(`  ${name}: not configured (set OCI_${name.toUpperCase()}_DIR)`);
-    else console.log(`  ${name}: ${dir} (${readdirSync(dir).join(", ")})`);
-  }
+server.listen(port, '127.0.0.1', () => {
+  console.log(`oci on http://127.0.0.1:${port}`);
+  Object.entries({ fresh: freshDirectory, public: publicDirectory }).forEach(([name, directory]) => {
+    if (!directory) {
+      console.log(`  ${name}: not configured (set OCI_${name.toUpperCase()}_DIR)`);
+      return;
+    }
+    console.log(`  ${name}: ${directory} (${readdirSync(directory).join(', ')})`);
+  });
 });

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, test } from "node:test";
-import { _test, handle } from "./oci.js";
+import { handle, testHooks } from "./oci.js";
 
 const HOST = "https://oci.atomdrift.org";
 const CUSTOMER = "i13_krypton85_h7q3mx2p9wkd4rz8bn5tvcyfd0";
@@ -11,8 +11,8 @@ const OID = "7k3mq9x2wd4prz8bn5tvcyfd0e";
 const OCI_INDEX_TYPE = "application/vnd.oci.image.index.v1+json";
 const OCI_MANIFEST_TYPE = "application/vnd.oci.image.manifest.v1+json";
 
-beforeEach(() => _test.muteLogs(true));
-afterEach(() => _test.muteLogs(false));
+beforeEach(() => testHooks.muteLogs(true));
+afterEach(() => testHooks.muteLogs(false));
 
 /**
  * @param {string|Uint8Array} data

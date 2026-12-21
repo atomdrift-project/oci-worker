@@ -1,0 +1,28 @@
+{
+  "env": {
+    "browser": true,
+    "es2024": true
+  },
+  "plugins": ["import"],
+  "rules": {
+    "eqeqeq": "error",
+    "import/no-cycle": "error",
+    "import/no-default-export": "error",
+    "no-constant-binary-expression": "error",
+    "no-nested-ternary": "error",
+    "no-param-reassign": ["error", { "props": true }],
+    "no-undef": "error",
+    "no-var": "error",
+    "prefer-const": "error"
+  },
+  "overrides": [
+    {
+      "files": ["worker.js"],
+      "rules": { "import/no-default-export": "off" }
+    },
+    {
+      "files": ["local.js", "local-bucket.js", "*.test.js", "scripts/*.mjs"],
+      "env": { "node": true }
+    }
+  ]
+}

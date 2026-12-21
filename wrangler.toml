@@ -1,5 +1,5 @@
 name = "oci"
-main = "oci.js"
+main = "worker.js"
 compatibility_date = "2026-08-19"
 
 # No workers.dev hostname. The custom domain is the only door to the registry.

@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import { dirBucket } from "./local-bucket.js";
-import worker, { _test, handle } from "./oci.js";
+import { handle, testHooks } from "./oci.js";
+import worker from "./worker.js";
 
 const origin = "https://oci.atomdrift.org";
 const token = `i13_carbon14_${"0".repeat(26)}`;
@@ -14,8 +15,8 @@ const authorization = `Bearer ${token}`;
 const digest = `sha256:${"b".repeat(64)}`;
 const encoder = new TextEncoder();
 
-beforeEach(() => _test.muteLogs(true));
-afterEach(() => _test.muteLogs(false));
+beforeEach(() => testHooks.muteLogs(true));
+afterEach(() => testHooks.muteLogs(false));
 
 function request(route, headers = {}, method = "GET") {
   return new Request(origin + route, { headers, method });
@@ -84,7 +85,7 @@ test("token service and every requested repository scope are checked", async () 
 
 test("request paths, tag names, ray headers and binding errors cannot disclose a token in logs", async (t) => {
   const logs = t.mock.method(console, "log", () => {});
-  _test.muteLogs(false);
+  testHooks.muteLogs(false);
   const fail = () => { throw new Error("binding failed for tok:" + token); };
   const env = { TOKENS_KV: { get: fail }, OCI_PUBLIC: { get: fail }, OCI_AE: { writeDataPoint: fail } };
   for (const route of ["/" + token, "/v2/scan/manifests/" + token, "/v2/scan/blobs/" + token]) {
@@ -131,7 +132,7 @@ test("a digest mismatch cannot produce a cacheable manifest or 304", async () =>
 });
 
 test("manifest type requires a matching v2 document and supports Docker image lists", () => {
-  const detect = (value) => _test.detectManifestMediaType(encoder.encode(JSON.stringify(value)));
+  const detect = (value) => testHooks.detectManifestMediaType(encoder.encode(JSON.stringify(value)));
   const mediaType = "application/vnd.docker.distribution.manifest.list.v2+json";
   assert.equal(detect({ mediaType }), null);
   assert.equal(detect({ mediaType, schemaVersion: 2, config: {}, layers: [] }), null);

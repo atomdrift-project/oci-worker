@@ -10,7 +10,7 @@ PORT ?= 8789
 # iso13/rules and beamline read.
 TOKENS ?= 97b2b44373d347f48b287b5ea6f2d9fb
 
-FILES = oci.js local.js local-bucket.js oci.test.js security.test.js scripts/deploy-cf.mjs
+FILES = worker.js oci.js local.js local-bucket.js oci.test.js security.test.js scripts/deploy-cf.mjs
 
 .PHONY: help lint test dev deploy deploy-cf
 
