@@ -1,0 +1,42 @@
+name = "oci"
+main = "oci.js"
+compatibility_date = "2026-08-19"
+
+# No workers.dev hostname. The custom domain is the only door to the registry.
+workers_dev = false
+
+# `custom_domain` makes wrangler create the DNS record and hostname binding on
+# deploy, matching iso13/rules. The atomdrift.org zone lives on this account.
+[[routes]]
+pattern = "oci.atomdrift.org"
+custom_domain = true
+
+# TOKENS_KV carries an account-specific namespace id and is materialized at
+# deploy time by `scripts/deploy-cf.mjs` (same dash-tokens namespace read by
+# beamline and iso13/rules).
+
+[observability]
+enabled = true
+head_sampling_rate = 1
+
+[observability.logs]
+invocation_logs = false
+
+# Same Analytics Engine dataset beamline and iso13/rules write, so Dash shows
+# lookup, analyze, rules, and container pulls on one series.
+[[analytics_engine_datasets]]
+binding = "OCI_AE"
+dataset = "beamline_requests"
+
+# Both channels, written by pulsar under `oci/` (`oci/blobs/sha256/*` and
+# `oci/tags/<repo>/<tag>`).
+#
+# isotope13-updates has no r2.dev URL and no custom domain, and must not
+# acquire one: iso13/rules and this Worker are the only doors to it.
+[[r2_buckets]]
+binding = "OCI_FRESH"
+bucket_name = "isotope13-updates"
+
+[[r2_buckets]]
+binding = "OCI_PUBLIC"
+bucket_name = "atomdrift-updates"
